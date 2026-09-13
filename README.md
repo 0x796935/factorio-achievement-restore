@@ -25,16 +25,20 @@ Based on comments on [Reddit](https://www.reddit.com/r/factorio/comments/1gacff0
 
 ### Known Limitations
 
-- **`/c` console commands only (currently).** Using `/editor` or the in-game cheat toggle sets a *different* flag byte (`Map+0x230`) in the save. The tool now attempts to patch that flag too (via the `FF FF 01 01 00` pattern), but it has not been confirmed to work for every case. If achievements are still disabled after running the tool on a `/editor` save, try the workaround below.
-- **Command log must still be present in the save.** The tool locates the flag by searching for the string `command-ran` in the save data. If a lot of game time has passed since you ran the command, that string may have scrolled out of the save's current chunk. **Workaround:** load the save in-game, run any harmless `/c` command (e.g. `/c game.player.print("hi")`), save again, then re-run this tool.
+- The tool supports saves disabled by `/c`, `/cheat`, and `/editor` when the corresponding command/editor marker is still present in a `level.dat` chunk.
+- `/cheat` saves are detected using `cheat-will-disable-achievements` or `player-tried-using-cheat`; the confirmed `01 00 01` + 16-byte `FF` layout resets only the command/cheat flag and preserves the trailing byte.
+- `/editor` saves are detected using the paired `editor-will-disable-achievements` and `player-tried-using-editor` markers (65 bytes apart) plus the surrounding editor record: two 0/1 state bytes, two 8-byte `FF` blocks, and the `50 46` record header. Large saves may place the same two flags before `01 07 FE 6E` and a 16-byte `FF` block; both flags are reset only in that exact structure. This remains stable when extra chat messages are present. Because Factorio's save layout is version-dependent, always verify the resulting `_changed.zip` in-game and keep the original backup.
+- If the editor markers have scrolled out, one unique full editor record or one unique large-save achievement record in a `level.dat` chunk can still be used; ambiguous chunks are left untouched. If a save also used `/editor` but has no unique record, the tool reports that limitation and does not guess among similar byte sequences, because that can corrupt map data.
+- If the marker has scrolled out of the current save chunks, load the save in-game, run any harmless `/c` command (e.g. `/c game.player.print("hi")`), save again, then re-run this tool.
+- For controlled investigation only, the old editor-only global search can be enabled with `FACTORIO_ENABLE_LEGACY_GLOBAL_EDITOR_SEARCH=1`. It scans `FF FF 01 01 00` across all level data and may patch unrelated map bytes; run it only against a disposable copy of a save.
 
 ### Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | "No cheat flag bytes found in file" | Flag pattern changed in this Factorio version, or save is already clean | Open an issue with your Factorio version |
-| "No command-ran marker found" | Command log scrolled out | See workaround above |
-| Achievements still disabled after tool reports success | `/editor` flag — may need binary-level patch | See [BeLikeBrett/factorio-achievement-unlocker](https://github.com/BeLikeBrett/factorio-achievement-unlocker) (Linux) or [oorzkws/FactorioAchievementEnabler](https://github.com/oorzkws/FactorioAchievementEnabler) (Windows) |
+| "No command/editor/cheat marker found" | Command/editor/cheat log scrolled out, or the save format changed | See workaround above or open an issue with the Factorio version |
+| Achievements still disabled after tool reports success | The save uses an unsupported layout or another achievement restriction | Keep the original backup and open an issue with the Factorio version |
 | Save corrupted after running tool | Older version of the tool — update to the latest commit | Pull latest and retry on a backup |
 
 ### License
