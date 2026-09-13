@@ -1,6 +1,7 @@
 {
   "scripts": {
-    "start": "node packer.mjs"
+    "start": "node packer.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "archiver": "^6.0.0",

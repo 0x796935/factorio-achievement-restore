@@ -5,6 +5,255 @@ import { createInterface } from 'readline';
 import yauzl from 'yauzl'
 import archiver from 'archiver'
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+const COMMAND_RAN_MARKER = Buffer.from('command-ran', 'ascii');
+const EDITOR_MARKERS = [
+  Buffer.from('editor-will-disable-achievements', 'ascii'),
+  Buffer.from('player-tried-using-editor', 'ascii'),
+];
+const EDITOR_WILL_MARKER = EDITOR_MARKERS[0];
+const EDITOR_TRIED_MARKER = EDITOR_MARKERS[1];
+const CHEAT_MARKERS = [
+  Buffer.from('cheat-will-disable-achievements', 'ascii'),
+  Buffer.from('player-tried-using-cheat', 'ascii'),
+];
+const LEGACY_EDITOR_PATTERN = Buffer.from([0xFF, 0xFF, 0x01, 0x01, 0x00]);
+const EIGHT_FF = Buffer.alloc(8, 0xFF);
+const SIXTEEN_FF = Buffer.alloc(16, 0xFF);
+const CHEAT_FLAG_LAYOUTS = [
+  {
+    pattern: Buffer.concat([Buffer.from([0x01, 0x01, 0x01]), SIXTEEN_FF]),
+    flags: [
+      { offset: 0, label: 'command/cheat' },
+      { offset: 1, label: 'editor' },
+    ],
+  },
+  {
+    pattern: Buffer.concat([Buffer.from([0x01, 0x00, 0x01]), SIXTEEN_FF]),
+    flags: [{ offset: 0, label: 'command/cheat' }],
+  },
+];
+const EDITOR_SEARCH_WINDOW = 64 * 1024;
+
+function findAllIndexes(buffer, pattern) {
+  const indexes = [];
+  let offset = -1;
+
+  while ((offset = buffer.indexOf(pattern, offset + 1)) !== -1) {
+    indexes.push(offset);
+  }
+
+  return indexes;
+}
+
+function findLastIndexBefore(buffer, pattern, before, start = 0) {
+  let lastIndex = -1;
+  let offset = buffer.indexOf(pattern, start);
+
+  while (offset !== -1 && offset < before) {
+    lastIndex = offset;
+    offset = buffer.indexOf(pattern, offset + 1);
+  }
+
+  return lastIndex;
+}
+
+function patchFlag(buffer, offset, label, changes) {
+  if (offset < 0 || offset >= buffer.length || buffer[offset] !== 0x01) {
+    return false;
+  }
+
+  buffer[offset] = 0x00;
+  changes.push({ offset, label });
+  return true;
+}
+
+function isByteFlag(value) {
+  return value === 0x00 || value === 0x01;
+}
+
+function isEditorEventLayout(buffer, flagOffset) {
+  if (
+    flagOffset < 0 ||
+    flagOffset + 28 > buffer.length ||
+    !isByteFlag(buffer[flagOffset]) ||
+    !isByteFlag(buffer[flagOffset + 1]) ||
+    !buffer.subarray(flagOffset + 2, flagOffset + 10).equals(EIGHT_FF) ||
+    !buffer.subarray(flagOffset + 12, flagOffset + 18).every(value => value === 0x00) ||
+    !buffer.subarray(flagOffset + 18, flagOffset + 26).equals(EIGHT_FF) ||
+    buffer[flagOffset + 26] !== 0x50 ||
+    buffer[flagOffset + 27] !== 0x46
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function findEditorLayoutOffsets(buffer, start = 0, before = buffer.length) {
+  const offsets = [];
+
+  for (const ffOffset of findAllIndexes(buffer, EIGHT_FF)) {
+    const candidateOffset = ffOffset - 2;
+    if (candidateOffset < start || candidateOffset >= before) {
+      continue;
+    }
+    if (isEditorEventLayout(buffer, candidateOffset) && !offsets.includes(candidateOffset)) {
+      offsets.push(candidateOffset);
+    }
+  }
+
+  return offsets;
+}
+
+function findEditorFlagAnchors(buffer) {
+  const anchors = [];
+  const structuralOffsets = findEditorLayoutOffsets(buffer);
+  const editorMarkerOffsets = EDITOR_MARKERS.flatMap(marker => findAllIndexes(buffer, marker));
+
+  for (const willOffset of findAllIndexes(buffer, EDITOR_WILL_MARKER)) {
+    const triedOffset = willOffset + 65;
+    if (!buffer.subarray(triedOffset, triedOffset + EDITOR_TRIED_MARKER.length).equals(EDITOR_TRIED_MARKER)) {
+      continue;
+    }
+
+    const searchStart = Math.max(0, willOffset - EDITOR_SEARCH_WINDOW);
+    const candidates = structuralOffsets.filter(offset => offset >= searchStart && offset < willOffset);
+    const flagOffset = candidates.at(-1) ?? -1;
+
+    if (flagOffset !== -1) {
+      anchors.push({ flagOffset, willOffset, triedOffset, source: 'editor marker' });
+    }
+  }
+
+  // If both text markers have scrolled out, accept one and only one complete
+  // editor record in this level.dat. Multiple records are ambiguous map data.
+  if (anchors.length === 0 && editorMarkerOffsets.length === 0 && structuralOffsets.length === 1) {
+    anchors.push({ flagOffset: structuralOffsets[0], source: 'unique editor structure' });
+  }
+
+  return anchors;
+}
+
+function patchLargeAchievementFlags(buffer, ffOffset, changes) {
+  if (
+    ffOffset < 11 ||
+    !isByteFlag(buffer[ffOffset - 11]) ||
+    !isByteFlag(buffer[ffOffset - 10]) ||
+    buffer[ffOffset - 9] !== 0x01 ||
+    buffer[ffOffset - 8] !== 0x07 ||
+    buffer[ffOffset - 7] !== 0xFE ||
+    buffer[ffOffset - 6] !== 0x6E ||
+    !buffer.subarray(ffOffset - 5, ffOffset).every(value => value === 0x00)
+  ) {
+    return false;
+  }
+
+  patchFlag(buffer, ffOffset - 11, 'command/cheat', changes);
+  patchFlag(buffer, ffOffset - 10, 'editor', changes);
+  return true;
+}
+
+function findLargeAchievementLayoutOffsets(buffer) {
+  const offsets = [];
+
+  for (const ffOffset of findAllIndexes(buffer, SIXTEEN_FF)) {
+    if (ffOffset < 11 || offsets.includes(ffOffset)) {
+      continue;
+    }
+
+    const probe = [];
+    for (let i = ffOffset - 11; i < ffOffset; i++) {
+      probe.push(buffer[i]);
+    }
+
+    const looksLikeLayout =
+      isByteFlag(probe[0]) &&
+      isByteFlag(probe[1]) &&
+      probe[2] === 0x01 &&
+      probe[3] === 0x07 &&
+      probe[4] === 0xFE &&
+      probe[5] === 0x6E &&
+      probe.slice(6).every(value => value === 0x00);
+
+    if (looksLikeLayout) {
+      offsets.push(ffOffset);
+    }
+  }
+
+  return offsets;
+}
+
+// Patch achievement-disable flags in an inflated level.dat payload.
+// Editor flags require either the editor event markers or a unique full editor
+// record; command flags remain anchored to command-ran markers.
+function patchAchievementFlags(input, { allowLegacyGlobalEditorSearch = false } = {}) {
+  const buffer = Buffer.from(input);
+  const changes = [];
+  const commandMarkerOffsets = findAllIndexes(buffer, COMMAND_RAN_MARKER);
+  const editorMarkerOffsets = EDITOR_MARKERS.flatMap(marker => findAllIndexes(buffer, marker));
+  const cheatMarkerOffsets = CHEAT_MARKERS.flatMap(marker => findAllIndexes(buffer, marker));
+  const editorFlagAnchors = findEditorFlagAnchors(buffer);
+  const largeAchievementLayoutOffsets = findLargeAchievementLayoutOffsets(buffer);
+
+  for (const markerOffset of commandMarkerOffsets) {
+    const ffOffset = findLastIndexBefore(buffer, SIXTEEN_FF, markerOffset);
+    if (ffOffset >= 11) {
+      if (!patchLargeAchievementFlags(buffer, ffOffset, changes)) {
+        patchFlag(buffer, ffOffset - 11, 'command/cheat', changes);
+      }
+    }
+
+  }
+
+  // Long-lived saves may retain the large achievement record after its text
+  // markers have scrolled out. Use it only when this level.dat has one exact
+  // candidate, otherwise unrelated map data would be indistinguishable.
+  if (commandMarkerOffsets.length === 0 && largeAchievementLayoutOffsets.length === 1) {
+    patchLargeAchievementFlags(buffer, largeAchievementLayoutOffsets[0], changes);
+  }
+
+  for (const markerOffset of cheatMarkerOffsets) {
+    const searchStart = Math.max(0, markerOffset - EDITOR_SEARCH_WINDOW);
+    let matchingLayout = null;
+    let matchingOffset = -1;
+
+    for (const layout of CHEAT_FLAG_LAYOUTS) {
+      const offset = findLastIndexBefore(buffer, layout.pattern, markerOffset, searchStart);
+      if (offset > matchingOffset) {
+        matchingLayout = layout;
+        matchingOffset = offset;
+      }
+    }
+
+    if (matchingLayout !== null) {
+      for (const flag of matchingLayout.flags) {
+        patchFlag(buffer, matchingOffset + flag.offset, flag.label, changes);
+      }
+    }
+  }
+
+  if (allowLegacyGlobalEditorSearch) {
+    for (const offset of findAllIndexes(buffer, LEGACY_EDITOR_PATTERN)) {
+      patchFlag(buffer, offset + 3, 'legacy global editor', changes);
+    }
+  }
+
+  for (const anchor of editorFlagAnchors) {
+    patchFlag(buffer, anchor.flagOffset, 'editor', changes);
+  }
+
+  return {
+    buffer,
+    changes,
+    foundCommandMarker: commandMarkerOffsets.length > 0,
+    foundEditorMarker: editorMarkerOffsets.length > 0,
+    foundCheatMarker: cheatMarkerOffsets.length > 0,
+    foundUniqueEditorStructure: editorFlagAnchors.some(anchor => anchor.source === 'unique editor structure'),
+    foundUniqueLargeAchievementStructure: commandMarkerOffsets.length === 0 && largeAchievementLayoutOffsets.length === 1,
+  };
+}
 
 // Unzip a Factorio save (`zipPath`) into `destDir`, writing every entry to disk.
 function extractZip(zipPath, destDir) {
@@ -63,6 +312,10 @@ function zipFolder(sourceFolder, targetZip) {
 
 // let user pick a savegame from %appdata%/Factorio/saves/*.zip
 async function main() {
+  if (process.env.FACTORIO_ENABLE_LEGACY_GLOBAL_EDITOR_SEARCH === '1') {
+    console.log('[!] Experimental editor-only global search is enabled. Use a disposable copy of the save.')
+  }
+
   let gamePath = '';
   let savesPath = '';
   switch(process.platform) {
@@ -200,7 +453,11 @@ async function removeCheatFromSavegame() {
   return new Promise((resolve, reject) => {
 
     const files = fs.readdirSync('./input');
-    let foundCommandRan = false;
+    let foundAchievementMarker = false;
+    let foundCommandMarker = false;
+    let foundEditorMarker = false;
+    let foundCheatMarker = false;
+    let foundUniqueEditorStructure = false;
 
     for (const file of files) {
       console.log(`starting to read file ${file}`)
@@ -225,51 +482,40 @@ async function removeCheatFromSavegame() {
         }
       }
 
-      let hexBuffer = Buffer.from(output)
-      const hex = hexBuffer.toString('hex');
-      // convert hex to ascii string
-      const outputString = hex.match(/.{1,2}/g).map(byte => String.fromCharCode(parseInt(byte, 16))).join('');
+      const patchResult = patchAchievementFlags(output, {
+        allowLegacyGlobalEditorSearch: process.env.FACTORIO_ENABLE_LEGACY_GLOBAL_EDITOR_SEARCH === '1',
+      });
+      foundAchievementMarker ||= patchResult.foundCommandMarker || patchResult.foundEditorMarker || patchResult.foundCheatMarker || patchResult.foundUniqueEditorStructure || patchResult.foundUniqueLargeAchievementStructure;
+      foundCommandMarker ||= patchResult.foundCommandMarker;
+      foundEditorMarker ||= patchResult.foundEditorMarker;
+      foundCheatMarker ||= patchResult.foundCheatMarker;
+      foundUniqueEditorStructure ||= patchResult.foundUniqueEditorStructure;
 
-
-      let changedCount = 0
-
-      if(!outputString.includes('command-ran')) {
-        continue;
+      if (patchResult.foundCommandMarker) {
+        console.log(`[!] Found command marker in ${file}`)
+      }
+      if (patchResult.foundEditorMarker) {
+        console.log(`[!] Found editor marker in ${file}`)
+      }
+      if (patchResult.foundCheatMarker) {
+        console.log(`[!] Found cheat marker in ${file}`)
+      }
+      if (patchResult.foundUniqueEditorStructure) {
+        console.log(`[!] Found unique editor flag structure in ${file}`)
+      }
+      if (patchResult.foundUniqueLargeAchievementStructure) {
+        console.log(`[!] Found unique large-save achievement structure in ${file}`)
+      }
+      for (const change of patchResult.changes) {
+        console.log(`[+] Removed cheat flag (${change.label}) from offset ${change.offset}`)
       }
 
-      foundCommandRan = true;
-      const foundCommandRanString = Buffer.from("command-ran", "ascii");
-      const foundCommandOffset = hexBuffer.indexOf(foundCommandRanString);
-      console.log(`[!] Found command in ${file}`)
-
-      // Primary pattern: cheat / command-ran flag (Map+0x22f in the Factorio
-      // binary, confirmed on Factorio 2.0.x by binary analysis).
-      // Context bytes 16 FF and then an offset of 11
-      const ffBlock = Buffer.alloc(16, 0xFF);
-      let ffOffset = -1;
-      for (let i = foundCommandOffset; i >= 16; i--) {
-        if (hexBuffer.subarray(i - 16, i).equals(ffBlock)) {
-          ffOffset = i - 16;
-          break;
-        }
-      }
-      if (ffOffset !== -1) {
-        const flagOffset = ffOffset - 11;
-        if (hexBuffer[flagOffset] === 0x01) {
-          console.log(`[+] Removed cheat flag (command/cheat) from offset ${flagOffset}`);
-          hexBuffer[flagOffset] = 0x00;
-          changedCount++;
-        }
-      } else {
-        console.log("[!] Invalid flag offset")
-      }
-      
-      if (changedCount === 0) {
+      if (patchResult.changes.length === 0) {
         console.log('[/] No cheat flag bytes found in file — save may already be clean, or the format has changed in this Factorio version.')
         continue;
       }
       // convert hexBuffer back to Uint8Array
-      output = Uint8Array.from(hexBuffer)
+      output = Uint8Array.from(patchResult.buffer)
 
       // Recompress using the same method as the original file
       if (compressionType === 'zlib') {
@@ -283,14 +529,19 @@ async function removeCheatFromSavegame() {
       fs.writeFileSync(`./output/${file}`, output)
     }
 
-    if (!foundCommandRan) {
+    if (!foundAchievementMarker) {
       console.log('')
-      console.log('[!] Warning: No "command-ran" marker was found in any level.dat file.')
+      console.log('[!] Warning: No command/editor/cheat marker was found in any level.dat file.')
       console.log('[!] This usually means one of:')
-      console.log('[!]   1. You used /editor or /cheat instead of /c (not supported yet)')
-      console.log('[!]   2. The command log has scrolled out of the current save chunks')
+      console.log('[!]   1. The command log has scrolled out of the current save chunks')
+      console.log('[!]   2. The save format changed in this Factorio version')
       console.log('[!] Workaround: load the save in-game, run any /c command (e.g.')
       console.log('[!]   /c game.player.print("test")), save again, then re-run this tool.')
+    } else if (!foundEditorMarker && (foundCommandMarker || foundCheatMarker)) {
+      console.log('')
+      console.log('[!] Note: No editor marker was found.')
+      console.log('[!] If this save also used /editor, its history may have scrolled out.')
+      console.log('[!] The tool will not guess an editor flag because that can corrupt map data.')
     }
 
     resolve();
@@ -312,4 +563,8 @@ async function getCustomPath() {
   }))
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}
+
+export { patchAchievementFlags };
