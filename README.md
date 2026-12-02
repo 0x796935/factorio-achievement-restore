@@ -25,7 +25,7 @@ Based on comments on [Reddit](https://www.reddit.com/r/factorio/comments/1gacff0
 
 ### Known Limitations
 
-- **`/c` console commands only (currently).** Using `/editor` or the in-game cheat toggle sets a *different* flag byte (`Map+0x230`) in the save. The tool now attempts to patch that flag too (via the `FF FF 01 01 00` pattern), but it has not been confirmed to work for every case. If achievements are still disabled after running the tool on a `/editor` save, try the workaround below.
+- **`/editor` saves (experimental).** Using `/editor` or the in-game cheat toggle sets a *different* flag in the save. When the `/c` pattern is not found, the tool looks for the `editor-will-disable-achievements` log entry, and if the preceding struct looks like `00 01 01 <tick> <tick> FF×8`, it clears the second byte and resets the second tick to `-1`. Tested on a single save only. If achievements are still disabled after running the tool on a `/editor` save, try the workaround below.
 - **Command log must still be present in the save.** The tool locates the flag by searching for the string `command-ran` in the save data. If a lot of game time has passed since you ran the command, that string may have scrolled out of the save's current chunk. **Workaround:** load the save in-game, run any harmless `/c` command (e.g. `/c game.player.print("hi")`), save again, then re-run this tool.
 
 ### Troubleshooting
