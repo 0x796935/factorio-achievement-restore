@@ -261,7 +261,21 @@ async function removeCheatFromSavegame() {
           changedCount++;
         }
       } else {
-        console.log("[!] Invalid flag offset")
+        // Editor variant: the struct is [3 flag bytes][tick1 u64][tick2 u64][FF x8]
+        // with flags 00 01 01 and tick2 set. The editor flag is the 2nd byte and
+        // tick2 must go back to -1. Anchored on the editor log entry.
+        const editorMarker = hexBuffer.indexOf(Buffer.from('editor-will-disable-achievements', 'ascii'));
+        const ff8 = editorMarker === -1 ? -1 : hexBuffer.lastIndexOf(Buffer.alloc(8, 0xFF), editorMarker);
+        const flagsOffset = ff8 - 19;
+        const tick2Offset = ff8 - 8;
+        if (ff8 !== -1 && flagsOffset >= 0 && hexBuffer.subarray(flagsOffset, flagsOffset + 3).equals(Buffer.from([0x00, 0x01, 0x01]))) {
+          console.log(`[+] Removed editor flag from offset ${flagsOffset + 1} and reset editor tick at offset ${tick2Offset}`);
+          hexBuffer[flagsOffset + 1] = 0x00;
+          hexBuffer.fill(0xFF, tick2Offset, tick2Offset + 8);
+          changedCount++;
+        } else {
+          console.log("[!] Invalid flag offset")
+        }
       }
       
       if (changedCount === 0) {
